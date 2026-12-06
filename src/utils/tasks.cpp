@@ -1,0 +1,796 @@
+#include "tasks.h"
+#include "src/core/app_state.h"
+
+#include <Arduino.h>
+#include <ArduinoJson.h>
+#include <vector>
+#include <algorithm>
+#include <cmath>
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
+
+#include <esp_system.h>
+#include <stdlib.h>
+#include <re.h>
+
+namespace Tasks
+{
+    namespace
+    {
+        std::vector<Task> taskList;
+        bool isLoaded = false;
+        SemaphoreHandle_t taskMutex = nullptr;
+
+        const char* TASKS_HOST =
+            "raw.githubusercontent.com";
+        const char* TASKS_BASE_PATH =
+            "/ultrajoker2000/feeder-tasks/main/";
+
+        void ConfigureSecureClient(WiFiClientSecure& client)
+        {
+            client.useBuiltinCACertBundle();
+        }
+
+        // скачивает содержимое файла
+        bool HttpGet(const String& path, String& response)
+        {
+            WiFiClientSecure client;
+            client.useBuiltinCACertBundle();
+            client.setTimeout(5000);
+
+            if (!client.connect(TASKS_HOST, 443))
+                return false;
+
+            client.print("GET ");
+            client.print(TASKS_BASE_PATH);
+            client.print(path);
+            client.print(" HTTP/1.1\r\n");
+
+            client.print("Host: ");
+            client.print(TASKS_HOST);
+            client.print("\r\n");
+
+            client.print("User-Agent: ESP32-TaskLoader\r\n");
+            client.print("Accept-Encoding: identity\r\n");
+            client.print("Connection: close\r\n\r\n");
+
+            String status = client.readStringUntil('\n');
+            status.trim();
+
+            if (!status.startsWith("HTTP/1.1 200 ") &&
+                !status.startsWith("HTTP/1.0 200 "))
+            {
+                client.stop();
+                return false;
+            }
+
+            int contentLength = -1;
+            bool chunked = false;
+            
+            bool headersComplete = false;
+
+            while (true)
+            {
+                String header = client.readStringUntil('\n');
+                header.trim();
+
+                if (header.isEmpty())
+                {
+                    headersComplete = true;
+                    break;
+                }    
+                    
+                String lowerHeader = header;
+                lowerHeader.toLowerCase();
+
+                if (lowerHeader.startsWith("content-length:"))
+                {
+                    String value = header.substring(15);
+                    value.trim();
+
+                    contentLength = value.toInt();
+
+                    if (contentLength < 0)
+                    {
+                        client.stop();
+                        return false;
+                    }
+                }
+
+                if (lowerHeader.startsWith("transfer-encoding:") &&
+                    lowerHeader.indexOf("chunked") >= 0)
+                {
+                    chunked = true;
+                }
+            }
+
+            response = "";
+
+            if (chunked)
+            {
+                while (true)
+                {
+                    String sizeLine = client.readStringUntil('\n');
+                    sizeLine.trim();
+
+                    int separator = sizeLine.indexOf(';');
+
+                    if (separator >= 0)
+                        sizeLine = sizeLine.substring(0, separator);
+
+                    unsigned long chunkSize =
+                        strtoul(sizeLine.c_str(), nullptr, 16);
+
+                    if (chunkSize == 0)
+                    {
+                        while (client.connected())
+                        {
+                            String trailer = client.readStringUntil('\n');
+                            if (trailer == "\r" || trailer.isEmpty())
+                                break;
+                        }
+
+                        break;
+                    }
+
+                    char buffer[128];
+
+                    while (chunkSize > 0)
+                    {
+                        size_t amount = (chunkSize < sizeof(buffer))
+                            ? static_cast<size_t>(chunkSize)
+                            : sizeof(buffer);
+
+                        size_t received = client.readBytes(buffer, amount);
+
+                        if (received == 0)
+                        {
+                            client.stop();
+                            return false;
+                        }
+
+                        response.concat(buffer, received);
+                        
+                        if (response.length() > 65536)
+                        {
+                            client.stop();
+                            return false;
+                        }
+
+                        chunkSize -= received;
+                    }
+
+                    client.readStringUntil('\n');
+                }
+            }
+            else if (contentLength >= 0)
+            {
+                if (contentLength > 65536)
+                {
+                    client.stop();
+                    return false;
+                }
+
+                response.reserve(contentLength);
+
+                while (response.length() < contentLength)
+                {
+                    char buffer[128];
+
+                    size_t remaining = contentLength - response.length();
+                    size_t amount = (remaining < sizeof(buffer))
+                        ? remaining
+                        : sizeof(buffer);
+
+                    size_t received = client.readBytes(buffer, amount);
+
+                    if (received == 0)
+                    {
+                        client.stop();
+                        return false;
+                    }
+
+                    response.concat(buffer, received);
+                }
+            }
+            else
+            {
+                while (client.connected() || client.available())
+                {
+                    char buffer[128];
+
+                    size_t received = client.readBytes(buffer, sizeof(buffer));
+
+                    if (received == 0)
+                        break;
+
+                    response.concat(buffer, received);
+
+                    if (response.length() > 65536)
+                    {
+                        client.stop();
+                        return false;
+                    }
+                }
+            }
+
+            client.stop();
+
+            return !response.isEmpty();
+        }
+
+        // получение списка путей
+        bool ParseIndex(
+            const String& content,
+            std::vector<String>& paths
+        )
+        {
+            paths.clear();
+
+            int start = 0;
+
+            while (start < content.length())
+            {
+                int end = content.indexOf('\n', start);
+
+                if (end == -1)
+                    end = content.length();
+
+                String path = content.substring(start, end);
+                path.trim();
+
+                if (!path.isEmpty())
+                {
+                    if (!path.startsWith("tasks/") ||
+                        !path.endsWith(".json") ||
+                        path.indexOf("..") != -1 ||
+                        path.indexOf('\\') != -1 ||
+                        path.indexOf('?') != -1 ||
+                        path.indexOf('#') != -1)
+                    {
+                        return false;
+                    }
+
+                    // проверка пустоты имени файла
+                    if (path.length() <= 11)
+                        return false;
+
+                    paths.push_back(path);
+                }
+
+                start = end + 1;
+            }
+
+            return !paths.empty();
+        }
+
+        bool ParseTaskJson(
+            JsonObjectConst json,
+            const String& id,
+            Task& result
+        );
+
+        // загружает и разбирает отдельное задание
+        bool LoadTaskFromPath(const String& path, Task& result)
+        {
+            String response;
+
+            if (!HttpGet(path, response))
+                return false;
+
+            if (response.length() > 4096)
+            {
+                return false;
+            }
+
+            DynamicJsonDocument doc(4096);
+
+            DeserializationError error = deserializeJson(doc, response);
+
+            if (error)
+                return false;
+
+            if (doc.overflowed())
+                return false;
+
+            if (!doc.is<JsonObject>())
+                return false;
+
+            JsonObjectConst json = doc.as<JsonObjectConst>();
+
+            int slashPosition = path.lastIndexOf('/');
+            int dotPosition = path.lastIndexOf('.');
+
+            if (dotPosition <= slashPosition + 1)
+                return false;
+
+            String id = path.substring(slashPosition + 1, dotPosition);
+
+            return ParseTaskJson(json, id, result);
+        }
+
+        // сгружает весь банк в временный вектор
+        bool LoadTasksFromServer()
+        {
+            String indexContent;
+
+            if (!HttpGet("index.txt", indexContent))
+                return false;
+
+            std::vector<String> paths;
+
+            if (!ParseIndex(indexContent, paths))
+                return false;
+
+            std::vector<Task> loadedTasks;
+
+            for (const String& path : paths)
+            {
+                Task task;
+
+                if (!LoadTaskFromPath(path, task))
+                    return false;
+
+                auto duplicate = std::find_if(
+                    loadedTasks.begin(),
+                    loadedTasks.end(),
+                    [&task](const Task& existing)
+                    {
+                        return existing.id == task.id;
+                    }
+                );
+
+                if (duplicate != loadedTasks.end())
+                    return false;
+
+                loadedTasks.push_back(task);
+            }
+
+            if (loadedTasks.empty())
+                return false;
+
+            if (xSemaphoreTake(taskMutex, portMAX_DELAY) != pdTRUE)
+                return false;
+
+            taskList.swap(loadedTasks);
+            isLoaded = true;
+
+            xSemaphoreGive(taskMutex);
+
+            return true;
+        }
+
+        // фоновая загрузка задач каждые 500мс
+        void TaskLoader(void* parameter)
+        {
+            while (true)
+            {
+                while (!State.wifiConnected)
+                {
+                    vTaskDelay(pdMS_TO_TICKS(500));
+                }
+
+                if (LoadTasksFromServer())
+                    break;
+
+                vTaskDelay(pdMS_TO_TICKS(10000));
+            }
+
+            vTaskDelete(nullptr);
+        }
+
+        bool ParseTaskType(const String& value, TaskType& result)
+        {
+            if (value == "choice")
+                result = TaskType::Choice;
+            else if (value == "number")
+                result = TaskType::Number;
+            else if (value == "text")
+                result = TaskType::Text;
+            else if (value == "logic")
+                result = TaskType::Logic;
+            else if (value == "code")
+                result = TaskType::Code;
+            else
+                return false;
+
+            return true;
+        }
+
+        bool ParseDifficulty(const String& value, Difficulty& result)
+        {
+            if (value == "easy")
+                result = Difficulty::Easy;
+            else if (value == "medium")
+                result = Difficulty::Medium;
+            else if (value == "hard")
+                result = Difficulty::Hard;
+            else
+                return false;
+
+            return true;
+        }
+    
+        bool ReadStringArray(
+            JsonObjectConst json,
+            const char* key,
+            std::vector<String>& result
+        )
+        {
+            if (!json[key].is<JsonArrayConst>())
+                return false;
+
+            JsonArrayConst array = json[key].as<JsonArrayConst>();
+
+            result.clear();
+
+            for (JsonVariantConst value : array)
+            {
+                if (!value.is<const char*>())
+                    return false;
+
+                result.push_back(value.as<const char*>());
+            }
+
+            return true;
+        }
+
+        bool ReadString(
+            JsonObjectConst json,
+            const char* key,
+            String& result,
+            bool required = true
+        )
+        {
+            if (!json.containsKey(key))
+            return !required;
+
+            if (!json[key].is<const char*>())
+                return false;
+
+            result = json[key].as<const char*>();
+            return true;
+        }
+
+        bool ParseTaskJson(
+            JsonObjectConst json,
+            const String& id,
+            Task& result
+        )
+        {
+            Task task;
+
+            String type;
+            String difficulty;
+
+            if (!ReadString(json, "type", type))
+                return false;
+
+            if (!ReadString(json, "difficulty", difficulty))
+                return false;
+
+            if (!ReadString(json, "topic", task.topic))
+                return false;
+
+            if (!ReadString(json, "question", task.question))
+                return false;
+
+            if (!ReadString(json, "imageUrl", task.imageUrl, false))
+                return false;
+
+            if (!ReadString(json, "explanation", task.explanation, false))
+                return false;
+
+            if (!ParseTaskType(type, task.type))
+                return false;
+
+            if (!ParseDifficulty(difficulty, task.difficulty))
+                return false;
+
+            // options — необязательный массив
+            if (json.containsKey("options"))
+            {
+                if (!ReadStringArray(json, "options", task.options))
+                    return false;
+            }
+
+            // answers и answerPatterns — обязательные массивы
+            if (!ReadStringArray(json, "answers", task.answers))
+                return false;
+
+            if (!ReadStringArray(json, "answerPatterns", task.answerPatterns))
+                return false;
+
+            // tolerance — необязательное число
+            task.tolerance = 0.0f;
+
+            if (json.containsKey("tolerance"))
+            {
+                if (!json["tolerance"].is<int>() &&
+                    !json["tolerance"].is<float>())
+                    return false;
+
+                task.tolerance = json["tolerance"].as<float>();
+
+                if (task.tolerance < 0.0f)
+                    return false;
+            }
+
+            // должен быть хотя бы один способ проверки ответа
+            if (task.answers.empty() && task.answerPatterns.empty())
+                return false;
+
+            task.id = id;
+            result = task;
+
+            return true;
+        }
+    }
+
+    bool Init()
+    {
+        // не допускаем повторную инициализацию
+        if (taskMutex != nullptr)
+            return true;
+
+        taskMutex = xSemaphoreCreateMutex();
+
+        if (taskMutex == nullptr)
+            return false;
+
+        BaseType_t result = xTaskCreate(
+            TaskLoader,
+            "TaskLoader",
+            8192,
+            nullptr,
+            1,
+            nullptr
+        );
+
+        if (result != pdPASS)
+        {
+            vSemaphoreDelete(taskMutex);
+            taskMutex = nullptr;
+            return false;
+        }
+
+        return true;
+    }
+
+    bool IsLoaded()
+    {
+        if (taskMutex == nullptr)
+            return false;
+
+        if (xSemaphoreTake(taskMutex, portMAX_DELAY) != pdTRUE)
+            return false;
+
+        bool result = isLoaded;
+
+        xSemaphoreGive(taskMutex);
+
+        return result;
+    }
+
+    uint32_t GetTaskCount()
+    {
+        if (taskMutex == nullptr)
+            return 0;
+
+        if (xSemaphoreTake(taskMutex, portMAX_DELAY) != pdTRUE)
+            return 0;
+
+        uint32_t count = taskList.size();
+
+        xSemaphoreGive(taskMutex);
+
+        return count;
+    }
+
+    bool GetTaskById(const String& id, Task& result)
+    {
+        if (taskMutex == nullptr)
+            return false;
+
+        if (xSemaphoreTake(taskMutex, portMAX_DELAY) != pdTRUE)
+            return false;
+
+        auto it = std::find_if(
+            taskList.begin(),
+            taskList.end(),
+            [&id](const Task& task)
+            {
+                return task.id == id;
+            }
+        );
+
+        bool found = it != taskList.end();
+
+        if (found)
+            result = *it;
+
+        xSemaphoreGive(taskMutex);
+
+        return found;
+    }
+
+    // выбирает случанйое задание из загруженного вектора
+    bool GetRandomTask(Task& result)
+    {
+        if (taskMutex == nullptr)
+            return false;
+
+        if (xSemaphoreTake(taskMutex, portMAX_DELAY) != pdTRUE)
+            return false;
+
+        if (taskList.empty())
+        {
+            xSemaphoreGive(taskMutex);
+            return false;
+        }
+
+        uint32_t index = esp_random() % taskList.size();
+
+        result = taskList[index];
+
+        xSemaphoreGive(taskMutex);
+
+        return true;
+    }
+
+    // получает задачи по теме
+    void GetTasksByTopic(
+        const String& topic,
+        std::vector<Task>& result
+    )
+    {
+        result.clear();
+
+        if (taskMutex == nullptr)
+            return;
+
+        if (xSemaphoreTake(taskMutex, portMAX_DELAY) != pdTRUE)
+            return;
+
+        for (const Task& task : taskList)
+        {
+            if (task.topic == topic)
+                result.push_back(task);
+        }
+
+        xSemaphoreGive(taskMutex);
+    }
+
+    // получение задач по сложности
+    void GetTasksByDifficulty(
+        Difficulty difficulty,
+        std::vector<Task>& result
+    )
+    {
+        result.clear();
+
+        if (taskMutex == nullptr)
+            return;
+
+        if (xSemaphoreTake(taskMutex, portMAX_DELAY) != pdTRUE)
+            return;
+
+        for (const Task& task : taskList)
+        {
+            if (task.difficulty == difficulty)
+                result.push_back(task);
+        }
+
+        xSemaphoreGive(taskMutex);
+    }
+
+    // получение задач по типу
+    void GetTasksByType(
+        TaskType type,
+        std::vector<Task>& result
+    )
+    {
+        result.clear();
+
+        if (taskMutex == nullptr)
+            return;
+
+        if (xSemaphoreTake(taskMutex, portMAX_DELAY) != pdTRUE)
+            return;
+
+        for (const Task& task : taskList)
+        {
+            if (task.type == type)
+                result.push_back(task);
+        }
+
+        xSemaphoreGive(taskMutex);
+    }
+
+    // компиляция шаблона и проверка
+    bool MatchesPattern(const String& answer, const String& pattern)
+    {
+        re_t regex = re_compile(pattern.c_str());
+
+        if (regex == nullptr)
+            return false;
+
+        int matchLength = 0;
+
+        int matchPosition = re_matchp(
+            regex,
+            answer.c_str(),
+            &matchLength
+        );
+
+        return matchPosition == 0 &&
+                matchLength == answer.length();
+    }
+
+    // проверка ответов
+    bool CheckAnswer(const Task& task, const String& answer)
+    {
+        String userAnswer = answer;
+        userAnswer.trim();
+
+        if (userAnswer.isEmpty())
+            return false;
+
+        // 1. проверка числового ответа
+        if (task.type == TaskType::Number)
+        {
+            char* end = nullptr;
+            float userValue = strtof(userAnswer.c_str(), &end);
+
+            if (end != userAnswer.c_str() &&
+                    *end == '\0' &&
+                        std::isfinite(userValue))
+            {
+                for (const String& correctAnswer : task.answers)
+                {
+                    char* correctEnd = nullptr;
+
+                    float correctValue = strtof(
+                        correctAnswer.c_str(),
+                        &correctEnd
+                    );
+
+                    if (correctEnd == correctAnswer.c_str() ||
+                        *correctEnd != '\0' || 
+                        !std::isfinite(correctValue))
+                    {
+                        continue;
+                    }
+                        
+
+                    if (fabsf(userValue - correctValue) <= task.tolerance)
+                        return true;
+                }
+            }
+        }
+
+        // 2. проверка точных ответов
+        for (const String& correctAnswer : task.answers)
+        {
+            String normalizedCorrect = correctAnswer;
+            normalizedCorrect.trim();
+
+            if (userAnswer.equalsIgnoreCase(normalizedCorrect))
+                return true;
+        }
+
+        // 3. проверка регулярных выражений
+        for (const String& pattern : task.answerPatterns)
+        {
+            if (MatchesPattern(userAnswer, pattern))
+                return true;
+        }
+
+        return false;
+    }
+}
