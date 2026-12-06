@@ -3,7 +3,11 @@
 #include <Arduino.h>
 #include <WiFiClientSecure.h>
 #include <AsyncTelegram2.h>
+#include <LittleFS.h>
 #include <inttypes.h>
+#include <string>
+#include <vector>
+#include <cstdlib>
 
 #include "../../core/config.h"
 #include "../../core/app_state.h"
@@ -35,6 +39,38 @@ namespace TelegramBot
         // Так разбирается очередь команд, накопившаяся до перезагрузки.
         bool draining = false;
         unsigned long lastMessageSeenAtMs = 0;
+
+        // --- Добавлено: хранилище задач и функция чтения из LittleFS ---
+        std::vector<std::string> easyTasks;
+        std::vector<std::string> mediumTasks;
+        std::vector<std::string> hardTasks;
+        std::string currentAnswer = "";
+
+        std::vector<std::string> LoadTasks(const char *path)
+        {
+            std::vector<std::string> tasks;
+            File file = LittleFS.open(path, "r");
+            if (!file)
+            {
+                Log::Warning(LOG_MODULE, "Не удалось открыть файл %s", path);
+                return tasks;
+            }
+
+            while (file.available())
+            {
+                String line = file.readStringUntil('\n');
+                line.trim(); // Убирает пробелы и символ '\r' по краям
+                if (line.length() > 0)
+                {
+                    tasks.push_back(line.c_str());
+                }
+            }
+
+            file.close();
+            Log::Info(LOG_MODULE, "Загружено задач из %s: %u", path, static_cast<unsigned int>(tasks.size()));
+            return tasks;
+        }
+        // ---------------------------------------------------------------
 
         void StartBot()
         {
@@ -90,6 +126,38 @@ namespace TelegramBot
             }
         }
 
+        // --- Добавлено: отправка случайного примера ---
+        void SendRandomTask(const TBMessage &msg, const char *difficulty)
+        {
+            std::vector<std::string> *list = nullptr;
+
+            if (strcmp(difficulty, "easy") == 0) list = &easyTasks;
+            if (strcmp(difficulty, "medium") == 0) list = &mediumTasks;
+            if (strcmp(difficulty, "hard") == 0) list = &hardTasks;
+
+            if (!list || list->empty())
+            {
+                SendReply(msg, "Список задач пуст или не загружен.");
+                return;
+            }
+
+            srand(millis());
+            int index = rand() % list->size();
+            std::string fullLine = (*list)[index];
+
+            size_t pos = fullLine.find('@');
+            if (pos == std::string::npos)
+            {
+                return;
+            }
+
+            std::string question = fullLine.substr(0, pos);
+            currentAnswer = fullLine.substr(pos + 1);
+
+            SendReply(msg, question.c_str());
+        }
+        // ----------------------------------------------
+
         void HandleMessage(const TBMessage &msg)
         {
             // У групп и каналов chat_id отрицательный - такие сообщения не обрабатываем.
@@ -112,6 +180,40 @@ namespace TelegramBot
                 SendReply(msg, "Я бот проекта Feeder for Students.");
                 return;
             }
+
+            if (msg.text == "/easy")
+            {
+                SendRandomTask(msg, "easy");
+                return;
+            }
+
+            if (msg.text == "/medium")
+            {
+                SendRandomTask(msg, "medium");
+                return;
+            }
+
+            if (msg.text == "/hard")
+            {
+                SendRandomTask(msg, "hard");
+                return;
+            }
+
+            // --- Добавлено: проверка ответа, если пример уже выдан ---
+            if (currentAnswer != "")
+            {
+                if (msg.text == currentAnswer.c_str())
+                {
+                    SendReply(msg, "Верно!");
+                    currentAnswer = "";
+                }
+                else
+                {
+                    SendReply(msg, "Неверно, попробуй ещё раз.");
+                }
+                return;
+            }
+            // ---------------------------------------------------------
 
             String reply;
             reply += "Данные входящего сообщения";
@@ -159,6 +261,19 @@ namespace TelegramBot
         bot.setUpdateTime(UPDATE_INTERVAL_MS);
         bot.setFormattingStyle(AsyncTelegram2::NONE);
         bot.setSerialDiagnostics(false);
+
+        // --- Добавлено: запуск LittleFS и загрузка задач ---
+        if (LittleFS.begin(true))
+        {
+            easyTasks = LoadTasks("/easy_tasks.txt");
+            mediumTasks = LoadTasks("/medium_tasks.txt");
+            hardTasks = LoadTasks("/hard_tasks.txt");
+        }
+        else
+        {
+            Log::Warning(LOG_MODULE, "Не удалось смонтировать LittleFS");
+        }
+        // ---------------------------------------------------
 
         Log::Info(LOG_MODULE, "Модуль инициализирован");
     }
