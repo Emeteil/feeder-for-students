@@ -1,6 +1,7 @@
 #include "tasks.h"
 #include "log.h"
-#include "src/core/app_state.h"
+#include "../core/app_state.h"
+#include "../core/event_bus.h"
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -20,6 +21,8 @@ namespace Tasks
     {
         std::vector<Task> taskList;
         bool isLoaded = false;
+        bool loadPending = false;
+        bool loadAttempted = false;
         constexpr unsigned long LOAD_TIMEOUT_MS = 30000;
 
         const char* TASKS_HOST =
@@ -311,6 +314,7 @@ namespace Tasks
             const unsigned long startedAt = millis();
             String indexContent;
 
+            Log::Debug("Tasks", "Скачиваю index.txt");
             if (!HttpGet("index.txt", indexContent))
                 return false;
 
@@ -555,21 +559,32 @@ namespace Tasks
         }
     }
 
-    bool Init()
+    void Init()
     {
-        static bool attempted = false;
-        if (attempted)
-            return isLoaded;
-        attempted = true;
+        if (!EventBus::Subscribe(EventBus::EventType::NetworkConnected,
+                [](const EventBus::Event&)
+                {
+                    if (!loadAttempted)
+                        loadPending = true;
+                }))
+            Log::Warning("Tasks", "Не удалось подписаться на событие подключения Wi-Fi");
+    }
 
-        if (State.wifiConnected && LoadTasksFromServer())
+    void Update()
+    {
+        if (!loadPending || !State.wifiConnected)
+            return;
+
+        loadPending = false;
+        loadAttempted = true;
+
+        if (LoadTasksFromServer())
         {
             DebugLoadedTasks();
-            return true;
+            return;
         }
 
-        Log::Warning("Tasks", "Не удалось загрузить банк заданий при запуске");
-        return false;
+        Log::Warning("Tasks", "Не удалось загрузить банк заданий после подключения Wi-Fi");
     }
 
     bool IsLoaded()

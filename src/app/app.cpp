@@ -22,6 +22,7 @@ namespace App
         // т.к. они подписываются на события внутри своего Init().
         EventBus::Init();
         Log::Init();
+
         Connectivity::Init();
         Tasks::Init();
         Display::Init();
@@ -39,5 +40,6 @@ namespace App
         Dispenser::Update();
         Sensors::Update();
         TelegramBot::Update();
+        Tasks::Update();
     }
 }

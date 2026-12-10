@@ -44,8 +44,9 @@ namespace Tasks
         String explanation;
     };
 
-    // однократная синхронная загрузка при запуске
-    bool Init();
+    // подписка на подключение Wi-Fi и однократная загрузка банка
+    void Init();
+    void Update();
 
     // состояние банка заданий
     bool IsLoaded();
