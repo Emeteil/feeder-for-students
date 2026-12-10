@@ -1,4 +1,5 @@
 #include "tasks.h"
+#include "log.h"
 #include "src/core/app_state.h"
 
 #include <Arduino.h>
@@ -7,12 +8,7 @@
 #include <algorithm>
 #include <cmath>
 
-#include <WiFi.h>
 #include <WiFiClientSecure.h>
-
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
-#include <freertos/semphr.h>
 
 #include <esp_system.h>
 #include <stdlib.h>
@@ -24,23 +20,18 @@ namespace Tasks
     {
         std::vector<Task> taskList;
         bool isLoaded = false;
-        SemaphoreHandle_t taskMutex = nullptr;
+        constexpr unsigned long LOAD_TIMEOUT_MS = 30000;
 
         const char* TASKS_HOST =
             "raw.githubusercontent.com";
         const char* TASKS_BASE_PATH =
             "/ultrajoker2000/feeder-tasks/main/";
 
-        void ConfigureSecureClient(WiFiClientSecure& client)
-        {
-            client.useBuiltinCACertBundle();
-        }
-
         // скачивает содержимое файла
         bool HttpGet(const String& path, String& response)
         {
             WiFiClientSecure client;
-            client.useBuiltinCACertBundle();
+            client.setInsecure();
             client.setTimeout(5000);
 
             if (!client.connect(TASKS_HOST, 443))
@@ -317,6 +308,7 @@ namespace Tasks
         // сгружает весь банк в временный вектор
         bool LoadTasksFromServer()
         {
+            const unsigned long startedAt = millis();
             String indexContent;
 
             if (!HttpGet("index.txt", indexContent))
@@ -331,6 +323,9 @@ namespace Tasks
 
             for (const String& path : paths)
             {
+                if (millis() - startedAt >= LOAD_TIMEOUT_MS)
+                    return false;
+
                 Task task;
 
                 if (!LoadTaskFromPath(path, task))
@@ -351,37 +346,65 @@ namespace Tasks
                 loadedTasks.push_back(task);
             }
 
-            if (loadedTasks.empty())
-                return false;
-
-            if (xSemaphoreTake(taskMutex, portMAX_DELAY) != pdTRUE)
+            if (loadedTasks.empty() || millis() - startedAt >= LOAD_TIMEOUT_MS)
                 return false;
 
             taskList.swap(loadedTasks);
             isLoaded = true;
-
-            xSemaphoreGive(taskMutex);
-
             return true;
         }
 
-        // фоновая загрузка задач каждые 500мс
-        void TaskLoader(void* parameter)
+        const char* TaskTypeName(TaskType type)
         {
-            while (true)
+            switch (type)
             {
-                while (!State.wifiConnected)
-                {
-                    vTaskDelay(pdMS_TO_TICKS(500));
-                }
-
-                if (LoadTasksFromServer())
-                    break;
-
-                vTaskDelay(pdMS_TO_TICKS(10000));
+                case TaskType::Choice: return "choice";
+                case TaskType::Number: return "number";
+                case TaskType::Text: return "text";
+                case TaskType::Logic: return "logic";
+                case TaskType::Code: return "code";
             }
+            return "unknown";
+        }
 
-            vTaskDelete(nullptr);
+        const char* DifficultyName(Difficulty difficulty)
+        {
+            switch (difficulty)
+            {
+                case Difficulty::Easy: return "easy";
+                case Difficulty::Medium: return "medium";
+                case Difficulty::Hard: return "hard";
+            }
+            return "unknown";
+        }
+
+        void DebugTaskList(const char* label, const std::vector<String>& items)
+        {
+            Log::Debug("Tasks", "  %s (%zu)", label, items.size());
+            for (size_t i = 0; i < items.size(); ++i)
+                Log::Debug("Tasks", "    [%zu] %s", i + 1, items[i].c_str());
+        }
+
+        void DebugLoadedTasks()
+        {
+            Log::Debug("Tasks", "Загружено заданий: %zu", taskList.size());
+            for (size_t i = 0; i < taskList.size(); ++i)
+            {
+                const Task& task = taskList[i];
+                Log::Debug("Tasks", "--- Задание %zu/%zu | ID: %s ---",
+                           i + 1, taskList.size(), task.id.c_str());
+                Log::Debug("Tasks", "  Тип: %s | Сложность: %s | Тема: %s",
+                           TaskTypeName(task.type), DifficultyName(task.difficulty), task.topic.c_str());
+                Log::Debug("Tasks", "  Вопрос:\n%s", task.question.c_str());
+                Log::Debug("Tasks", "  Изображение: %s",
+                           task.imageUrl.isEmpty() ? "-" : task.imageUrl.c_str());
+                DebugTaskList("Варианты", task.options);
+                DebugTaskList("Ответы", task.answers);
+                DebugTaskList("Шаблоны ответов", task.answerPatterns);
+                Log::Debug("Tasks", "  Допуск: %.9g", static_cast<double>(task.tolerance));
+                Log::Debug("Tasks", "  Пояснение:\n%s",
+                           task.explanation.isEmpty() ? "-" : task.explanation.c_str());
+            }
         }
 
         bool ParseTaskType(const String& value, TaskType& result)
@@ -534,72 +557,33 @@ namespace Tasks
 
     bool Init()
     {
-        // не допускаем повторную инициализацию
-        if (taskMutex != nullptr)
-            return true;
+        static bool attempted = false;
+        if (attempted)
+            return isLoaded;
+        attempted = true;
 
-        taskMutex = xSemaphoreCreateMutex();
-
-        if (taskMutex == nullptr)
-            return false;
-
-        BaseType_t result = xTaskCreate(
-            TaskLoader,
-            "TaskLoader",
-            8192,
-            nullptr,
-            1,
-            nullptr
-        );
-
-        if (result != pdPASS)
+        if (State.wifiConnected && LoadTasksFromServer())
         {
-            vSemaphoreDelete(taskMutex);
-            taskMutex = nullptr;
-            return false;
+            DebugLoadedTasks();
+            return true;
         }
 
-        return true;
+        Log::Warning("Tasks", "Не удалось загрузить банк заданий при запуске");
+        return false;
     }
 
     bool IsLoaded()
     {
-        if (taskMutex == nullptr)
-            return false;
-
-        if (xSemaphoreTake(taskMutex, portMAX_DELAY) != pdTRUE)
-            return false;
-
-        bool result = isLoaded;
-
-        xSemaphoreGive(taskMutex);
-
-        return result;
+        return isLoaded;
     }
 
     uint32_t GetTaskCount()
     {
-        if (taskMutex == nullptr)
-            return 0;
-
-        if (xSemaphoreTake(taskMutex, portMAX_DELAY) != pdTRUE)
-            return 0;
-
-        uint32_t count = taskList.size();
-
-        xSemaphoreGive(taskMutex);
-
-        return count;
+        return taskList.size();
     }
 
     bool GetTaskById(const String& id, Task& result)
     {
-        if (taskMutex == nullptr)
-            return false;
-
-        if (xSemaphoreTake(taskMutex, portMAX_DELAY) != pdTRUE)
-            return false;
-
         auto it = std::find_if(
             taskList.begin(),
             taskList.end(),
@@ -614,7 +598,6 @@ namespace Tasks
         if (found)
             result = *it;
 
-        xSemaphoreGive(taskMutex);
 
         return found;
     }
@@ -622,23 +605,13 @@ namespace Tasks
     // выбирает случанйое задание из загруженного вектора
     bool GetRandomTask(Task& result)
     {
-        if (taskMutex == nullptr)
-            return false;
-
-        if (xSemaphoreTake(taskMutex, portMAX_DELAY) != pdTRUE)
-            return false;
-
         if (taskList.empty())
-        {
-            xSemaphoreGive(taskMutex);
             return false;
-        }
 
         uint32_t index = esp_random() % taskList.size();
 
         result = taskList[index];
 
-        xSemaphoreGive(taskMutex);
 
         return true;
     }
@@ -651,19 +624,12 @@ namespace Tasks
     {
         result.clear();
 
-        if (taskMutex == nullptr)
-            return;
-
-        if (xSemaphoreTake(taskMutex, portMAX_DELAY) != pdTRUE)
-            return;
-
         for (const Task& task : taskList)
         {
             if (task.topic == topic)
                 result.push_back(task);
         }
 
-        xSemaphoreGive(taskMutex);
     }
 
     // получение задач по сложности
@@ -674,19 +640,12 @@ namespace Tasks
     {
         result.clear();
 
-        if (taskMutex == nullptr)
-            return;
-
-        if (xSemaphoreTake(taskMutex, portMAX_DELAY) != pdTRUE)
-            return;
-
         for (const Task& task : taskList)
         {
             if (task.difficulty == difficulty)
                 result.push_back(task);
         }
 
-        xSemaphoreGive(taskMutex);
     }
 
     // получение задач по типу
@@ -697,19 +656,12 @@ namespace Tasks
     {
         result.clear();
 
-        if (taskMutex == nullptr)
-            return;
-
-        if (xSemaphoreTake(taskMutex, portMAX_DELAY) != pdTRUE)
-            return;
-
         for (const Task& task : taskList)
         {
             if (task.type == type)
                 result.push_back(task);
         }
 
-        xSemaphoreGive(taskMutex);
     }
 
     // компиляция шаблона и проверка
