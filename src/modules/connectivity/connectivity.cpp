@@ -24,11 +24,19 @@ namespace Connectivity
         unsigned long lastAttemptAtMs = 0;
         bool wasConnected = false;
 
+        bool UpdateConnectionStatus()
+        {
+            bool isConnected = WiFi.status() == WL_CONNECTED;
+            State.wifiConnected = isConnected;
+            return isConnected;
+        }
+
         void TryConnect()
         {
             Log::Debug(LOG_MODULE, "Connecting to Wi-Fi SSID '%s'...", WIFI_SSID);
             WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
             lastAttemptAtMs = millis();
+            UpdateConnectionStatus();
         }
     }
 
@@ -40,8 +48,7 @@ namespace Connectivity
 
     void Update()
     {
-        bool isConnected = WiFi.status() == WL_CONNECTED;
-        State.wifiConnected = isConnected;
+        bool isConnected = UpdateConnectionStatus();
 
         if (isConnected && !wasConnected)
         {
