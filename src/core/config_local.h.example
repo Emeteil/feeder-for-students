@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 
 /*
  * Скопируйте этот файл в src/core/config_local.h (он в .gitignore
@@ -9,8 +10,15 @@
  * не закоммитите чужой Wi-Fi пароль или токен бота.
  */
 
-#define WIFI_SSID     "your-wifi-name"
+#define WIFI_SSID "your-wifi-name"
 #define WIFI_PASSWORD "your-wifi-password"
+
+struct WiFiNetwork { const char *ssid; const char *password; };
+
+const WiFiNetwork WIFI_NETWORKS[] = {
+    {"your-wifi-name", "your-wifi-password"},
+};
+const size_t WIFI_NETWORKS_COUNT = sizeof(WIFI_NETWORKS) / sizeof(WIFI_NETWORKS[0]);
 
 #define TELEGRAM_BOT_TOKEN "your-telegram-bot-token"
 // По умолчанию бот подключается к Telegram напрямую.

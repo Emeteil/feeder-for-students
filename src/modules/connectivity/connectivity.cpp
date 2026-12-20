@@ -17,11 +17,29 @@ namespace Connectivity
     {
         const char LOG_MODULE[] = "Connectivity";
 
-        // Пример неблокирующего переподключения: НЕ используем
-        // WiFi.waitForConnectResult() (он блокирует), а просто
-        // периодически проверяем WiFi.status() внутри Update().
-        const unsigned long RECONNECT_INTERVAL_MS = 5000;
-        unsigned long lastAttemptAtMs = 0;
+        struct Timer 
+        {
+            unsigned long startedAtMs = 0;
+            unsigned long durationMs = 0;
+
+            void Start(unsigned long ms)
+            {
+                startedAtMs = millis();
+                durationMs = ms;
+            }
+
+            bool Expired() const
+            {
+                return millis() - startedAtMs >= durationMs;
+            }
+        };
+
+        enum class Phase { Idle, Scanning, Connecting };
+
+        Phase phase = Phase::Idle;
+        Timer timer; // таймаут текущей фазы
+        int currentIndex = -1; // сеть к которой подключаемся
+        int failedIndex = -1; // сеть которая только что не подключилась
         bool wasConnected = false;
 
         bool UpdateConnectionStatus()
@@ -31,23 +49,119 @@ namespace Connectivity
             return isConnected;
         }
 
-        void TryConnect()
+        void Fail() 
         {
-            Log::Debug(LOG_MODULE, "Connecting to Wi-Fi SSID '%s'...", WIFI_SSID);
-            WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-            lastAttemptAtMs = millis();
-            UpdateConnectionStatus();
+            WiFi.scanDelete();
+            WiFi.disconnect();
+            phase = Phase::Idle;
+            timer.Start(WIFI_RETRY_INTERVAL_MS);
+        }
+
+        // выбор сети с наилучшим сигналом
+        int PickBestNetwork(int found)
+        {
+            int best = -1;
+            int bestSignal = -1000;
+            
+            for (int i = 0; i < found; i++)
+            {
+                for (size_t k = 0; k < WIFI_NETWORKS_COUNT; k++)
+                {
+                    if ((int)k == failedIndex || WiFi.SSID(i) != WIFI_NETWORKS[k].ssid)
+                        continue;
+                    if (WiFi.RSSI(i) > bestSignal)
+                    {
+                        bestSignal = WiFi.RSSI(i);
+                        best = (int)k;
+                    }
+                }
+            }
+            return best;
+        }
+        
+        void Step()
+        {
+            if (UpdateConnectionStatus())
+            {
+                if (phase == Phase::Connecting)
+                {
+                    Log::Info(LOG_MODULE, "Connected to '%s'", WIFI_NETWORKS[currentIndex].ssid);
+                    failedIndex = -1;
+                    phase = Phase::Idle;
+                    timer.Start(0);
+                    return;
+                }
+            }
+
+            switch (phase)
+            {
+                case Phase::Idle:
+                    if (timer.Expired())
+                    {
+                        WiFi.scanDelete();
+                        WiFi.scanNetworks(true);
+                        phase = Phase::Scanning;
+                        timer.Start(WIFI_SCAN_TIMEOUT_MS);
+                    }
+                    break;
+                
+                case Phase::Scanning:
+                {
+                    int found = WiFi.scanComplete();
+                    if (found == WIFI_SCAN_RUNNING)
+                    {
+                        if (timer.Expired())
+                            Fail();
+                        break;
+                    }
+
+                    int best = found >= 0 ? PickBestNetwork(found) : -1;
+                    WiFi.scanDelete();
+
+                    if (best < 0)
+                    {
+                        Log::Warning(LOG_MODULE, "No suitable known network");
+                        failedIndex = -1;
+                        Fail();
+                        break;
+                    }
+
+                    currentIndex = best;
+                    Log::Debug(LOG_MODULE, "Connecting to '%s'", WIFI_NETWORKS[best].ssid);
+                    WiFi.begin(WIFI_NETWORKS[best].ssid, WIFI_NETWORKS[best].password);
+                    phase = Phase::Connecting;
+                    timer.Start(WIFI_CONNECT_TIMEOUT_MS);
+                    break;
+                }
+
+                case Phase::Connecting:
+                    if (timer.Expired())
+                    {
+                        Log::Warning(LOG_MODULE, "Failed to connect to '%s'", WIFI_NETWORKS[currentIndex].ssid);
+                        failedIndex = currentIndex;
+                        Fail();
+                    }
+                    break;
+            }
         }
     }
 
     void Init()
     {
+        WiFi.persistent(false);
+        WiFi.setAutoReconnect(false);
         WiFi.mode(WIFI_STA);
-        TryConnect();
+        
+        while (!UpdateConnectionStatus())
+        {
+            Step();
+            yield();
+        }
     }
 
     void Update()
     {
+        Step();
         bool isConnected = UpdateConnectionStatus();
 
         if (isConnected && !wasConnected)
@@ -61,10 +175,5 @@ namespace Connectivity
             Log::Warning(LOG_MODULE, "Network disconnected");
         }
         wasConnected = isConnected;
-
-        if (!isConnected && millis() - lastAttemptAtMs >= RECONNECT_INTERVAL_MS)
-        {
-            TryConnect();
-        }
     }
 }

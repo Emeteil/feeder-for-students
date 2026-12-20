@@ -24,3 +24,7 @@ const Log::Level LOG_LEVEL = Log::Level::Info;
 #define DEBUG_LOG_THROTTLE_MS 1000
 
 #include "config_local.h"
+
+const unsigned long WIFI_SCAN_TIMEOUT_MS = 15000; // сколько ждать завершения скана
+const unsigned long WIFI_CONNECT_TIMEOUT_MS = 10000; // сколько ждать подключения к выбранной сети
+const unsigned long WIFI_RETRY_INTERVAL_MS = 5000; // пауза между неудачными попытками
