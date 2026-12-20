@@ -32,10 +32,14 @@ namespace Connectivity
             {
                 return millis() - startedAtMs >= durationMs;
             }
-        }
+        };
 
-        const unsigned long RECONNECT_INTERVAL_MS = 5000;
-        unsigned long lastAttemptAtMs = 0;
+        enum class Phase { Idle, Scanning, Connecting };
+
+        Phase phase = Phase::Idle;
+        Timer timer; // таймаут текущей фазы
+        int currentIndex = -1; // сеть к которой подключаемся
+        int failedIndex = -1; // сеть которая только что не подключилась
         bool wasConnected = false;
 
         bool UpdateConnectionStatus()
@@ -45,12 +49,12 @@ namespace Connectivity
             return isConnected;
         }
 
-        void TryConnect()
+        void Fail() 
         {
-            Log::Debug(LOG_MODULE, "Connecting to Wi-Fi SSID '%s'...", WIFI_SSID);
-            WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-            lastAttemptAtMs = millis();
-            UpdateConnectionStatus();
+            WiFi.scanDelete();
+            WiFi.disconnect();
+            phase = Phase::Idle;
+            timer.Start(WIFI_RETRY_INTERVAL_MS);
         }
     }
 
