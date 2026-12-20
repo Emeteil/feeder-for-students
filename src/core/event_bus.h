@@ -35,6 +35,10 @@ namespace EventBus
         NetworkDisconnected,
 
         // Сюда добавляйте новые события.
+        
+        // Запрос на выдачу приза из отсека `intValue` (1, 2 или 3).
+        DispenseRequested,
+
 
         // Всегда должно быть последним - используется для размера таблиц.
         EventTypeCount
