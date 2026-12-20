@@ -16,7 +16,7 @@
 struct WiFiNetwork { const char *ssid; const char *password; };
 
 const WiFiNetwork WIFI_NETWORKS[] = {
-    {"Ntl_59", "01424625"},
+    {"your-wifi-name", "your-wifi-password"},
 };
 const size_t WIFI_NETWORKS_COUNT = sizeof(WIFI_NETWORKS) / sizeof(WIFI_NETWORKS[0]);
 

@@ -148,12 +148,20 @@ namespace Connectivity
 
     void Init()
     {
+        WiFi.persistent(false);
+        WiFi.setAutoReconnect(false);
         WiFi.mode(WIFI_STA);
-        TryConnect();
+        
+        while (!UpdateConnectionStatus())
+        {
+            Step();
+            yield();
+        }
     }
 
     void Update()
     {
+        Step();
         bool isConnected = UpdateConnectionStatus();
 
         if (isConnected && !wasConnected)
@@ -167,10 +175,5 @@ namespace Connectivity
             Log::Warning(LOG_MODULE, "Network disconnected");
         }
         wasConnected = isConnected;
-
-        if (!isConnected && millis() - lastAttemptAtMs >= RECONNECT_INTERVAL_MS)
-        {
-            TryConnect();
-        }
     }
 }
