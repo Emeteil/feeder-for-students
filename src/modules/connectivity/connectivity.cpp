@@ -56,6 +56,29 @@ namespace Connectivity
             phase = Phase::Idle;
             timer.Start(WIFI_RETRY_INTERVAL_MS);
         }
+
+        // выбор сети с наилучшим сигналом
+        int PickBestNetwork(int found)
+        {
+            int best = -1;
+            int bestSignal = -1000;
+            
+            for (int i = 0; i < found; i++)
+            {
+                for (size_t k = 0; k < WIFI_NETWORKS_COUNT; k++)
+                {
+                    if ((int)k == failedIndex || WiFi.SSID(i) != WIFI_NETWORKS[k].ssid)
+                        continue;
+                    if (WiFi.RSSI(i) > bestSignal)
+                    {
+                        bestSignal = WiFi.RSSI(i);
+                        best = (int)k;
+                    }
+                }
+            }
+            return best;
+        }
+                
     }
 
     void Init()
