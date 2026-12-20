@@ -17,9 +17,23 @@ namespace Connectivity
     {
         const char LOG_MODULE[] = "Connectivity";
 
-        // Пример неблокирующего переподключения: НЕ используем
-        // WiFi.waitForConnectResult() (он блокирует), а просто
-        // периодически проверяем WiFi.status() внутри Update().
+        struct Timer 
+        {
+            unsigned long startedAtMs = 0;
+            unsigned long durationMs = 0;
+
+            void Start(unsigned long ms)
+            {
+                startedAtMs = millis();
+                durationMs = ms;
+            }
+
+            bool Expired() const
+            {
+                return millis() - startedAtMs >= durationMs;
+            }
+        }
+
         const unsigned long RECONNECT_INTERVAL_MS = 5000;
         unsigned long lastAttemptAtMs = 0;
         bool wasConnected = false;
