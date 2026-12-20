@@ -78,7 +78,72 @@ namespace Connectivity
             }
             return best;
         }
+        
+        void Step()
+        {
+            if (UpdateConnectionStatus())
+            {
+                if (phase == Phase::Connecting)
+                {
+                    Log::Info(LOG_MODULE, "Connected to '%s'", WIFI_NETWORKS[currentIndex].ssid);
+                    failedIndex = -1;
+                    phase = Phase::Idle;
+                    timer.Start(0);
+                    return;
+                }
+            }
+
+            switch (phase)
+            {
+                case Phase::Idle:
+                    if (timer.Expired())
+                    {
+                        WiFi.scanDelete();
+                        WiFi.scanNetworks(true);
+                        phase = Phase::Scanning;
+                        timer.Start(WIFI_SCAN_TIMEOUT_MS);
+                    }
+                    break;
                 
+                case Phase::Scanning:
+                {
+                    int found = WiFi.scanComplete();
+                    if (found == WIFI_SCAN_RUNNING)
+                    {
+                        if (timer.Expired())
+                            Fail();
+                        break;
+                    }
+
+                    int best = found >= 0 ? PickBestNetwork(found) : -1;
+                    WiFi.scanDelete();
+
+                    if (best < 0)
+                    {
+                        Log::Warning(LOG_MODULE, "No suitable known network");
+                        failedIndex = -1;
+                        Fail();
+                        break;
+                    }
+
+                    currentIndex = best;
+                    Log::Debug(LOG_MODULE, "Connecting to '%s'", WIFI_NETWORKS[best].ssid);
+                    WiFi.begin(WIFI_NETWORKS[best].ssid, WIFI_NETWORKS[best].password);
+                    phase = Phase::Connecting;
+                    timer.Start(WIFI_CONNECT_TIMEOUT_MS);
+                    break;
+                }
+
+                case Phase::Connecting:
+                    if (timer.Expired())
+                    {
+                        Log::Warning(LOG_MODULE, "Failed to connect to '%s'", WIFI_NETWORKS[currentIndex].ssid);
+                        failedIndex = currentIndex;
+                        Fail();
+                    }
+                    break;
+            }
+        }
     }
 
     void Init()
