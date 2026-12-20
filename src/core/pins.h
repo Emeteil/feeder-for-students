@@ -10,17 +10,17 @@
  * всегда заводите здесь PIN_... и используйте его.
  */
 
-// ---- Дисплей (SPI) ------------------------------------------------------
+// ---- Дисплей (SPI) ----------------------------------------
+#define PIN_DISPLAY_RST  13
 // #define PIN_DISPLAY_CS   5
 // #define PIN_DISPLAY_DC   17
-// #define PIN_DISPLAY_RST  4
 // #define PIN_DISPLAY_MOSI 23
 // #define PIN_DISPLAY_SCK  18
 // #define PIN_DISPLAY_MISO -1
 
-// ---- Сенсорный экран (если отдельный контроллер тача) -------------------
-// #define PIN_TOUCH_SDA 21
-// #define PIN_TOUCH_SCL 22
+// ---- Сенсорный экран (если отдельный контроллер тача) -----
+#define PIN_TOUCH_SDA 21
+#define PIN_TOUCH_SCL 22
 // #define PIN_TOUCH_IRQ -1
 
 // ---- Диспенсер (шаговики/серво по отсекам) -------------------------------
