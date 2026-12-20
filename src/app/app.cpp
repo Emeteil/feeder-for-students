@@ -4,6 +4,7 @@
 #include "../core/app_state.h"
 
 #include "../utils/log.h"
+#include "../utils/tasks.h"
 
 #include "../modules/connectivity/connectivity.h"
 #include "../modules/display/display.h"
@@ -23,6 +24,7 @@ namespace App
         Log::Init();
 
         Connectivity::Init();
+        Tasks::Init();
         Display::Init();
         Dispenser::Init();
         Sensors::Init();
@@ -38,5 +40,6 @@ namespace App
         Dispenser::Update();
         Sensors::Update();
         TelegramBot::Update();
+        Tasks::Update();
     }
 }
